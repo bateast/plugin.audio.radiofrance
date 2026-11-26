@@ -1,14 +1,13 @@
 #!/usr/bin/python3
 
-from urllib.parse import urlencode, quote_plus
+from urllib.parse import urlencode, quote_plus, urlparse, urlunparse, parse_qsl
 import base64
 import json
+import re
 import sys
 import time
-import requests
 from enum import Enum
 from time import localtime, strftime
-from concurrent.futures import ThreadPoolExecutor
 import itertools
 
 RADIOFRANCE_PAGE = "https://www.radiofrance.fr"
@@ -26,6 +25,16 @@ SITE_HEADERS = {"Referer": RADIOFRANCE_PAGE + "/", "Origin": RADIOFRANCE_PAGE}  
 # search in the browser's network tab, look for `getSearchItems`, and update it).
 SEARCH_REMOTE = "/_app/remote/7lqoro/getSearchItems"
 HTTP_TIMEOUT = 15
+# Live radio rewind, as the web player does it: the same stream url with `&timeshift=-<seconds behind live>`.
+# The server answers an ordinary live playlist (7 segments of 4 s) shifted back in time, so any player can
+# play it; at least 59 minutes of history were retrievable in a capture.
+TIMESHIFT_PARAM = "timeshift"
+STREAM_HOST = "stream.radiofrance.fr"
+REWIND_CHOICES = ((30107, 300), (30108, 900), (30109, 3600))  # (label string id, seconds back)
+SKIP_BACK, SKIP_FORWARD = -15, 30  # the web player's buttons
+STARTUP_ALLOWANCE = 5  # seconds of buffering at (re)start that do not count as time spent paused
+USER_AGENT = "Mozilla/5.0 (compatible; Kodi plugin.audio.radiofrance)"
+LIVEMETA_TIMEOUT = 3  # "now playing" only decorates a station: never let it hold up a listing
 LIVE_TTL = 60  # seconds a live-station answer is reused
 
 # Old data model: `format` values that are not browsable items.
@@ -84,26 +93,91 @@ def typename(data):
         return "HIGHLIGHT"
     return raw.upper()
 
-def fetch_data(url, headers=None):
-    response = requests.get(url, headers=headers, timeout=HTTP_TIMEOUT)
+# Optional callable(message) set by the add-on to write to Kodi's log.
+log_hook = None
+
+def _note(message):
+    if log_hook is not None:
+        log_hook(message)
+
+def _open_with_requests(url, headers, timeout):
+    import requests  # slow to import (about 3 times the standard library): only when it is really needed
+    response = requests.get(url, headers=headers, timeout=timeout)
     response.raise_for_status()
-    return response.json()
+    return response.content
+
+# Where the time of the last request went, in seconds (for the [timing] line):
+# `headers` = connection + TLS + request + server until the response starts, `body` = transfer + gunzip.
+last_http = {}
+
+def _open(url, headers=None, timeout=HTTP_TIMEOUT):
+    """Body of a GET, as bytes.
+
+    The standard library does the work: importing `requests` took more time at every start of the
+    add-on than all the rest of it. `requests` (and its certificate bundle) is only the fallback
+    for the two cases where the standard library cannot do what it did: systems whose own
+    certificates cannot verify the site, and a server refusing the request (403).
+    The network modules are imported here, not at the top: a run served from the cache or a
+    run that only builds a menu never needs them (about a quarter of the start-up time).
+    """
+    import gzip
+    import ssl
+    import urllib.error
+    import urllib.request
+
+    request = urllib.request.Request(url, headers=dict({"Accept-Encoding": "gzip", "User-Agent": USER_AGENT}, **(headers or {})))
+    started = time.perf_counter()
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            opened = time.perf_counter()
+            body = response.read()
+            if response.headers.get("Content-Encoding", "").lower() == "gzip":
+                body = gzip.decompress(body)
+            last_http.update(headers=opened - started, body=time.perf_counter() - opened)
+            return body
+    except urllib.error.HTTPError as e:
+        if e.code != 403:
+            raise
+        reason = "403"
+    except (urllib.error.URLError, ssl.SSLError) as e:
+        if not isinstance(getattr(e, "reason", e), ssl.SSLError):
+            raise
+        reason = "certificate"
+    _note(f"urllib failed ({reason}) on {url}: trying requests")
+    return _open_with_requests(url, headers, timeout)
+
+def fetch_text(url, headers=None, timeout=HTTP_TIMEOUT):
+    return _open(url, headers, timeout).decode("utf-8")
+
+def fetch_data(url, headers=None, timeout=HTTP_TIMEOUT):
+    return json.loads(_open(url, headers, timeout))
 
 _live_cache = {}
 
-def fetch_live(url):
+# Optional object with get(key) / put(key, value) set by the add-on: the stream lookup of a radio
+# (`transistor/live/<id>`: stream url + name of the "now playing" rule) does not change from one run
+# to the next, so it is kept on disk and only "now playing" is asked for every time.
+store = None
+
+def fetch_live(url, timeout=HTTP_TIMEOUT):
     """fetch_data() with a short-lived cache: "now playing" is asked for every brand on every listing."""
     hit = _live_cache.get(url)
     if hit is not None and time.time() - hit[0] < LIVE_TTL:
         if isinstance(hit[1], Exception):
             raise hit[1]
         return hit[1]
+    stored = store.get(url) if store is not None and TRANSISTOR_PATH in url else None
+    if stored is not None:
+        _live_cache[url] = (time.time(), stored)
+        return stored
     try:
-        data = fetch_data(url, SITE_HEADERS)
+        data = fetch_data(url, SITE_HEADERS, timeout)
     except Exception as e:
         _live_cache[url] = (time.time(), e)  # don't hammer an endpoint that is failing
         raise
     _live_cache[url] = (time.time(), data)
+    if store is not None and TRANSISTOR_PATH in url:
+        store.put(url, data)
     return data
 
 def _dig(data, *keys):
@@ -116,15 +190,38 @@ def _dig(data, *keys):
 def _clean(value):
     return value.strip() if isinstance(value, str) and value.strip() else None
 
+# The site never asks its image proxy for the original (up to 16 megapixels): it requests
+# /pikapi/images/<id>/<width>x<height>, one of the sizes listed in the image's `presets`, and
+# gets a 3 to 40 KB WebP. Images that list no preset get the size the site uses for their shape.
+THUMB_SIZES = ((0.9, 1.1, "200x200"),    # square
+               (0.5, 0.65, "280x480"),   # portrait
+               (1.7, 1.8, "560x315"))    # 16:9
+
+def thumb_size(visual):
+    declared = [p for p in visual.get('presets') or [] if isinstance(p, str) and re.fullmatch(r"\d+x\d+", p)]
+    if declared:
+        return min(declared, key=lambda p: int(p.split("x")[0]) * int(p.split("x")[1]))
+    width, height = visual.get('width'), visual.get('height')
+    if isinstance(width, (int, float)) and isinstance(height, (int, float)) and height > 0:
+        ratio = width / height
+        for low, high, size in THUMB_SIZES:
+            if low <= ratio <= high:
+                return size
+    return None  # unknown shape: leave the url as it is
+
 def image_src(visual):
-    """URL of an image node. New model images may only carry an `id`: the CDN serves it from /pikapi/images/<id>."""
+    """URL of an image node, sized for a list thumbnail. New model images may only carry an `id`:
+    the CDN serves it from /pikapi/images/<id>."""
     if not isinstance(visual, dict):
         return None
     if _clean(visual.get('src')):
-        return visual['src']
-    if _clean(visual.get('id')):
-        return f"{RADIOFRANCE_PAGE}/pikapi/images/{visual['id']}"
-    return None
+        base = visual['src']
+    elif _clean(visual.get('id')):
+        base = f"{RADIOFRANCE_PAGE}/pikapi/images/{visual['id']}"
+    else:
+        return None
+    size = thumb_size(visual)
+    return f"{base.rstrip('/')}/{size}" if size and base.startswith(RADIOFRANCE_PAGE + "/pikapi/images/") and base.count("/") == 5 else base
 
 def get_key_src(key, data):
     if not isinstance(data, dict):
@@ -541,7 +638,7 @@ class Brand(Item):
         self.station = _clean(_dig(live, 'metadata', 'firstLine')) or self.station
         self.title = self.station
         try:
-            now = fetch_live(LIVEMETA_URL + live['liveApiRule'].lstrip("/"))['now']
+            now = fetch_live(LIVEMETA_URL + live['liveApiRule'].lstrip("/"), LIVEMETA_TIMEOUT)['now']
             self.title = f"{now['firstLine']} ({self.station})"
             self.artists = _clean(now.get('secondLine')) or ""
             self.image = image_src({'id': now.get('cover')}) or self.image
@@ -553,6 +650,41 @@ def live_url(brand_id):
 
 def live_stream_url(live):
     return live['sources'][0]['url']
+
+def timeshift_url(url, offset):
+    """`url` (a live stream playlist) as it plays `offset` seconds behind live (offset <= 0; 0 = live)."""
+    parts = urlparse(url)
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != TIMESHIFT_PARAM]
+    if offset < 0:
+        query.append((TIMESHIFT_PARAM, str(int(offset))))
+    return urlunparse(parts._replace(query=urlencode(query)))
+
+def stream_offset(url):
+    """Seconds behind live (<= 0) that a stream url asks for."""
+    for key, value in parse_qsl(urlparse(url).query):
+        if key == TIMESHIFT_PARAM:
+            try:
+                return min(0, int(value))
+            except ValueError:
+                return 0
+    return 0
+
+def is_live_stream(url):
+    parts = urlparse(url) if isinstance(url, str) else None
+    return parts is not None and parts.netloc == STREAM_HOST and parts.path.endswith(".m3u8")
+
+def estimate_offset(state, now, player_time):
+    """How far behind live the listener is *now*.
+
+    `state` = {"offset": seconds behind live requested at the last (re)start, "since": wall clock of
+    that start}. A live stream keeps its offset while it plays; pausing (or buffering) lets it grow,
+    which shows as wall clock time that the player's own clock did not count.
+    """
+    offset = state["offset"]
+    elapsed = now - state["since"]
+    if player_time is not None and 0 <= player_time <= elapsed + 2:
+        offset -= max(0.0, elapsed - player_time - STARTUP_ALLOWANCE)
+    return min(0, offset)
 
 class Slug(Item):
     def __init__(self, data, index, context = None):
@@ -815,6 +947,7 @@ if __name__ == "__main__":
 
     # print(json.dumps(subs))
     display(item)
+    from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor() as p:
         sub_items = list(p.map(safe_create_item, itertools.count(), iter(subs), repeat(context)))
     list(map(display, filter(None, sub_items)))

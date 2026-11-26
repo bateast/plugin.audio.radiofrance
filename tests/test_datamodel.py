@@ -168,7 +168,7 @@ class Brand(unittest.TestCase):
         utils._live_cache.clear()
 
     def feed(self, mapping):
-        def fetch(url, headers=None):
+        def fetch(url, headers=None, timeout=None):
             if url not in mapping:
                 raise OSError("404 " + url)
             return mapping[url]
@@ -201,10 +201,9 @@ class Brand(unittest.TestCase):
             self.assertIsNone(create_item(0, {"__typename": "Brand", "brand": "x"}).path)
 
     def test_live_requests_carry_the_site_headers(self):
-        with mock.patch.object(utils.requests, "get") as get:
-            get.return_value.json.return_value = {}
+        with mock.patch.object(utils, "_open", return_value=b"{}") as opened:
             utils.fetch_live("https://www.radiofrance.fr/transistor/live/1")
-        self.assertEqual(get.call_args.kwargs["headers"], utils.SITE_HEADERS)
+        self.assertEqual(opened.call_args.args[1], utils.SITE_HEADERS)
 
 
 class ConceptAndEpisodePages(unittest.TestCase):
@@ -312,7 +311,7 @@ class SearchTests(unittest.TestCase):
 
     def test_request_url_and_headers(self):
         seen = []
-        def fetch(url, headers=None):
+        def fetch(url, headers=None, timeout=None):
             seen.append((url, headers))
             return {"type": "result", "result": json.dumps([{"a": 1}, "ok"])}
         with mock.patch.object(utils, "fetch_data", side_effect=fetch):
@@ -339,6 +338,46 @@ class SearchTests(unittest.TestCase):
         old = {"items": {"concepts": {"contents": [{"model": "Concept", "title": "c", "path": "c"}]},
                          "expressions_articles": {"contents": [{"model": "Expression", "title": "e", "href": "/e"}]}}}
         self.assertEqual(len(create_item(0, old).subs), 2)
+
+
+class Speed(unittest.TestCase):
+    BASE = "https://www.radiofrance.fr/pikapi/images/"
+
+    def test_now_playing_has_a_short_timeout_and_the_stream_lookup_does_not(self):
+        timeouts = {}
+        def fetch(url, headers=None, timeout=None):
+            timeouts[url.split("/")[2]] = timeout
+            return {"sources": [{"url": "https://s/x.m3u8"}], "liveApiRule": "live/1/r", "now": {"firstLine": "a"}}
+        utils._live_cache.clear()
+        self.addCleanup(utils._live_cache.clear)  # the live cache is module state: don't leak it into other tests
+        with mock.patch.object(utils, "fetch_data", side_effect=fetch):
+            create_item(0, {"__typename": "Brand", "id": "1", "brand": "franceinter"})
+        self.assertEqual(timeouts, {"www.radiofrance.fr": utils.HTTP_TIMEOUT, "api.radiofrance.fr": utils.LIVEMETA_TIMEOUT})
+        self.assertLess(utils.LIVEMETA_TIMEOUT, utils.HTTP_TIMEOUT)
+
+    def test_declared_preset_is_used_smallest_first(self):
+        node = {"id": "a", "src": self.BASE + "a", "presets": ["1280x720", "560x315"], "width": 4096, "height": 2299}
+        self.assertEqual(utils.image_src(node), self.BASE + "a/560x315")
+
+    def test_thumbnail_size_by_shape_when_no_preset(self):
+        self.assertEqual(utils.image_src({"id": "s", "width": 3000, "height": 3000}), self.BASE + "s/200x200")
+        self.assertEqual(utils.image_src({"id": "p", "width": 560, "height": 960}), self.BASE + "p/280x480")
+        self.assertEqual(utils.image_src({"id": "l", "width": 4096, "height": 2304}), self.BASE + "l/560x315")
+
+    def test_unknown_shape_keeps_the_plain_url(self):
+        self.assertEqual(utils.image_src({"id": "b", "width": 4000, "height": 1000}), self.BASE + "b")
+        self.assertEqual(utils.image_src({"id": "n"}), self.BASE + "n")
+        self.assertEqual(utils.image_src({"src": "https://cdn.example.com/x.jpg", "width": 3000, "height": 3000}), "https://cdn.example.com/x.jpg")
+
+    def test_malformed_presets_are_ignored(self):
+        node = {"id": "m", "presets": ["", "big", None, 3], "width": 3000, "height": 3000}
+        self.assertEqual(utils.image_src(node), self.BASE + "m/200x200")
+
+    def test_list_items_get_sized_art(self):
+        item = create_item(0, expression("e", square={"id": "sq", "width": 3000, "height": 3000},
+                                         visual={"id": "v", "width": 4096, "height": 2304}))
+        self.assertTrue(item.icon.endswith("/sq/200x200"))
+        self.assertTrue(item.image.endswith("/v/560x315"))
 
 
 class LiveCache(unittest.TestCase):

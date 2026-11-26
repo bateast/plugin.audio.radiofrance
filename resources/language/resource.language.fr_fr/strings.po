@@ -42,3 +42,19 @@ msgstr "Flux audio introuvable"
 msgctxt "#30106"
 msgid "page error"
 msgstr "Impossible de charger la page RadioFrance"
+
+msgctxt "#30107"
+msgid "rewind 5 min"
+msgstr "Revenir 5 minutes en arrière"
+
+msgctxt "#30108"
+msgid "rewind 15 min"
+msgstr "Revenir 15 minutes en arrière"
+
+msgctxt "#30109"
+msgid "rewind 1 h"
+msgstr "Revenir 1 heure en arrière"
+
+msgctxt "#30110"
+msgid "already live"
+msgstr "Déjà en direct"

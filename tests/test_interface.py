@@ -1,35 +1,15 @@
 """Playable list items, with a minimal fake xbmcgui (no Kodi needed)."""
 import os
 import sys
-import types
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 
-class FakeTag:
-    def __init__(self):
-        self.calls = {}
+sys.path.insert(0, os.path.dirname(__file__))
+import kodi_stubs
 
-    def __getattr__(self, name):
-        if name.startswith("set"):
-            return lambda *args: self.calls.__setitem__(name, args)
-        raise AttributeError(name)
-
-
-class FakeListItem:
-    def __init__(self, label="", path=None):
-        self.tag, self.props = FakeTag(), {}
-
-    def setIsFolder(self, value): pass
-    def setArt(self, art): pass
-    def setProperty(self, key, value): self.props[key] = value
-    def getMusicInfoTag(self, offscreen=False): return self.tag
-
-
-sys.modules.setdefault("xbmcgui", types.SimpleNamespace(ListItem=FakeListItem))
-sys.argv = sys.argv[:1] + ["1", ""] if len(sys.argv) < 3 else sys.argv
-sys.argv[0] = "plugin://plugin.audio.radiofrance/"
+kodi_stubs.install()
 
 import utils
 from interface import Playable
@@ -52,10 +32,20 @@ class PlayableTag(unittest.TestCase):
 
     def test_lazy_station_never_exposes_its_lookup_url_to_kodi(self):
         from unittest import mock
+        utils._live_cache.clear()  # an earlier lookup of the same station would make it resolvable
+        self.addCleanup(utils._live_cache.clear)
         with mock.patch.object(utils, "fetch_data", side_effect=OSError("down")):
             url, li = build({"__typename": "Brand", "id": "1", "brand": "franceinter"})
         self.assertNotIn("setURL", li.tag.calls)
         self.assertIn("mode=brand", url)
+
+    def test_items_are_built_offscreen(self):
+        # without offscreen=True every call on the item takes Kodi's GUI lock and can wait for the UI thread
+        _, playable = build({"__typename": "Expression", "id": "e1", "title": "Ep", "href": "/p/ep"})
+        from interface import Folder
+        _, folder_item, _ = Folder(utils.create_item(0, {"__typename": "Concept", "id": "c", "title": "C", "href": "/c"}), {}).construct()
+        self.assertTrue(playable.offscreen)
+        self.assertTrue(folder_item.offscreen)
 
     def test_direct_media_url_is_still_set(self):
         url, li = build({"model": "Expression", "title": "old", "href": "/p/old",

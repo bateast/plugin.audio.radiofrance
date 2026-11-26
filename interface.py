@@ -13,7 +13,9 @@ class Element:
         self.mode = mode
 
     def construct(self):
-        li = xbmcgui.ListItem(self.title)
+        # offscreen: the item is only handed to addDirectoryItems(), so Kodi must not take its GUI lock
+        # on every call (each could wait for the UI thread; 20 episodes took ~0.9 s to build)
+        li = xbmcgui.ListItem(self.title, offscreen=True)
         li.setIsFolder(self.is_folder)
         li.setArt(self.art)
         self.args['mode'] = self.mode
@@ -114,6 +116,12 @@ class Playable(Element):
         tag.setDuration(self.duration)
         if self.release:
             tag.setReleaseDate(self.release)
+
+        if self.mode == "brand" and self.path:
+            # the site's rewind, from the context menu of a station: "Rewind 5 min / 15 min / 1 h"
+            li.addContextMenuItems([
+                (localize(label), "RunPlugin(" + build_url({"mode": "timeshift", "url": self.path, "offset": seconds}) + ")")
+                for label, seconds in REWIND_CHOICES])
 
         return url, li, False
 

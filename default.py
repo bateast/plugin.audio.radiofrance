@@ -1,11 +1,11 @@
+import time
+_STARTED = time.perf_counter()  # start of the add-on's own start-up (the [timing] line shows how long the imports take)
 import os
 import datetime
 import json
 
 import sys
-import requests
 from urllib.parse import parse_qs
-from concurrent.futures import ThreadPoolExecutor
 import itertools
 
 import xbmc
@@ -13,35 +13,36 @@ import xbmcvfs
 import xbmcgui
 import xbmcplugin
 
+import utils
 from utils import *
 from interface import *
+from cache import PageCache
+
+STARTUP = time.perf_counter() - _STARTED
+utils.log_hook = lambda message: xbmc.log(message, xbmc.LOGINFO)
 
 DEFAULT_MANIFESTATION = 0
 RADIOFRANCE_PAGE = "https://www.radiofrance.fr"
 
-# v2: pages are now stored decoded with the current data model; don't read caches of older versions
-CACHE_FILE = os.path.join(xbmcvfs.translatePath('special://temp/'), 'radiofrance_cache_v2.json')
 CACHE_TIMEOUT = datetime.timedelta(seconds=300)
+CACHE_DIR = os.path.join(xbmcvfs.translatePath('special://temp/'), 'radiofrance_cache_v3')
+CACHE = PageCache(CACHE_DIR, CACHE_TIMEOUT.total_seconds())
 
-# Function to save cache to a file
-def save_cache(data):
-    now = datetime.datetime.now()
-    data = {k: v for k, v in data.items() if now - datetime.datetime.fromisoformat(v['datetime']) < CACHE_TIMEOUT}
-    with open(CACHE_FILE, 'w') as f:
-        xbmc.log("Caching to :" + CACHE_FILE, xbmc.LOGINFO)
-        json.dump(data, f)
+# the stream lookup of a radio (url + "now playing" rule) is static: kept on disk for 30 minutes (set up in main())
+LIVE_STORE_DIR = os.path.join(xbmcvfs.translatePath('special://temp/'), 'radiofrance_live_v1')
 
-# Function to load cache from a file
-def load_cache():
-    if os.path.exists(CACHE_FILE):
-        with open(CACHE_FILE, 'r') as f:
-            xbmc.log("Loading cach from :" + CACHE_FILE, xbmc.LOGINFO)
-            try:
-                data = json.load(f)
-            except:
-                return {}
-            return data
-    return {}
+# caches of previous versions: one big json file that was read and rewritten on every navigation
+for old in ('my_cache.json', 'radiofrance_cache_v2.json'):
+    try:
+        os.remove(os.path.join(xbmcvfs.translatePath('special://temp/'), old))
+    except OSError:
+        pass
+
+def needs_network(raw):
+    """Only live radios make requests while a menu is built (stream + now playing): they alone are worth threads."""
+    if not isinstance(raw, dict):
+        return False
+    return typename(raw) == Model.BRAND.name or any(typename(sub) == Model.BRAND.name for sub in collect_subs(raw) if isinstance(sub, dict))
 
 def build_lists(data, args, url):
     gui_elements_list = []
@@ -66,8 +67,12 @@ def build_lists(data, args, url):
     Pages(item, args).add(gui_elements_list)
 
     context = data.get('context', {})
-    with ThreadPoolExecutor() as executor:
-        elements_lists = list(executor.map(lambda idx, data: add_with_index(idx, data, args, context), range(len(items_list)), items_list))
+    if any(needs_network(raw) for raw in items_list):
+        from concurrent.futures import ThreadPoolExecutor  # imported when needed: ~100 ms on a small device
+        with ThreadPoolExecutor() as executor:
+            elements_lists = list(executor.map(lambda idx, data: add_with_index(idx, data, args, context), range(len(items_list)), items_list))
+    else:
+        elements_lists = [add_with_index(idx, raw, args, context) for idx, raw in enumerate(items_list)]
 
     gui_elements_list.extend(itertools.chain.from_iterable(elements_lists))
 
@@ -82,7 +87,7 @@ def add_with_index(index, data, args, context):
         xbmc.log(f"Error: {e} on {e.data}", xbmc.LOGERROR)
         return []
 
-    xbmc.log(str(item), xbmc.LOGINFO)
+    xbmc.log(str(item), xbmc.LOGDEBUG)
     elements_list = []
     url = args.get("url", [""])[0]
 
@@ -108,29 +113,103 @@ def add_with_index(index, data, args, context):
 
     return elements_list
 
+LIVE_PROPERTY = "radiofrance.live"  # on the Home window: survives from one run of the add-on to the next
+
+def remember_live(stream, offset):
+    state = {"stream": stream, "offset": offset, "since": time.time()}
+    xbmcgui.Window(10000).setProperty(LIVE_PROPERTY, json.dumps(state))
+
+def recall_live():
+    try:
+        state = json.loads(xbmcgui.Window(10000).getProperty(LIVE_PROPERTY))
+        return state if isinstance(state, dict) and {"stream", "offset", "since"} <= set(state) else None
+    except ValueError:
+        return None
+
+def resolve_stream(url):
+    """The stream of a live radio: `url` is either the stream or the lookup url of a radio listed while it was unreachable."""
+    if TRANSISTOR_PATH in url:
+        return live_stream_url(fetch_live(url))
+    return url
+
+def play_live(stream, offset=0):
+    """Play a live stream `offset` seconds behind live (0 = live) and remember where we are for skip()."""
+    url = timeshift_url(stream, offset)
+    remember_live(stream, offset)
+    xbmc.log(f"[timeshift] playing {url}", xbmc.LOGINFO)
+    play(url)
+
 def brand(args):
     url = args.get("url", [""])[0]
     xbmc.log(f"[Play Brand]: {url}", xbmc.LOGINFO)
-    if TRANSISTOR_PATH in url:
-        # listed while the live API was unreachable: resolve the stream now
-        try:
-            url = live_stream_url(fetch_live(url))
-        except Exception as e:
-            fail_playback(f"Cannot resolve live stream: {e}")
-            return
-    play(url)
+    try:
+        stream = resolve_stream(url)
+    except Exception as e:
+        fail_playback(f"Cannot resolve live stream: {e}")
+        return
+    play_live(stream, 0)
+
+def timeshift(args):
+    """A live radio played `offset` seconds behind live (from the "Rewind" entries of a station's context menu)."""
+    url = args.get("url", [""])[0]
+    offset = -abs(int(args.get("offset", ["0"])[0]))
+    xbmc.log(f"[Rewind]: {url} by {-offset} s", xbmc.LOGINFO)
+    try:
+        stream = resolve_stream(url)
+    except Exception as e:
+        fail_playback(f"Cannot resolve live stream: {e}")
+        return
+    play_live(stream, offset)
+
+def skip(args):
+    """Back / forward in the live radio that is playing, as the web player's buttons do: the stream is
+    reopened at the new offset (the site's playlists are all "live"; there is nothing to seek in).
+    Anything else that is playing keeps Kodi's own skip."""
+    delta = int(args.get("delta", ["0"])[0])
+    player = xbmc.Player()
+    playing = player.getPlayingFile() if player.isPlaying() else ""
+    state = recall_live()
+    if state and playing and timeshift_url(playing, 0) == timeshift_url(state["stream"], 0):
+        pass
+    elif is_live_stream(playing):  # started some other way: the offset is in the url, the pauses are unknown
+        state = {"stream": timeshift_url(playing, 0), "offset": stream_offset(playing), "since": time.time()}
+    else:
+        xbmc.executebuiltin("Action(StepForward)" if delta > 0 else "Action(StepBack)")
+        return
+
+    try:
+        player_time = player.getTime()
+    except RuntimeError:
+        player_time = None
+    now = time.time()
+    current = estimate_offset(state, now, player_time)
+    new_offset = min(0, round(current + delta))
+    xbmc.log(f"[skip] {delta:+d} s: requested offset {state['offset']}, player time {player_time}, "
+             f"since start {now - state['since']:.0f} s => now {current:.0f} s behind live, new offset {new_offset}", xbmc.LOGINFO)
+    if new_offset == 0 and stream_offset(playing) == 0 and abs(current) < 10:
+        xbmcgui.Dialog().notification("RadioFrance", localize(30110), xbmcgui.NOTIFICATION_INFO)  # already live
+        return
+
+    url = timeshift_url(state["stream"], new_offset)
+    try:
+        item = player.getPlayingItem()  # keeps the title and the art of what is playing
+    except (RuntimeError, AttributeError):
+        item = xbmcgui.ListItem()
+    item.setPath(url)
+    remember_live(state["stream"], new_offset)
+    player.play(url, item)
 
 def episode(args):
     """Resolve an episode (player endpoint, or episode page) to its audio file and play it."""
     url = args.get("url", [""])[0]
     xbmc.log(f"[Play Episode]: {url}", xbmc.LOGINFO)
+    started = time.perf_counter()
     try:
         if AOD_PATH in url:
             audio = aod_stream_url(fetch_data(url, SITE_HEADERS))
         else:
-            response = requests.get(f"{url}/__data.json", timeout=HTTP_TIMEOUT)
-            response.raise_for_status()
-            audio = find_audio_url(expand_json(response.text))
+            audio = find_audio_url(expand_json(fetch_text(f"{url}/__data.json")))
+        log_timings(url, {"startup": STARTUP, "resolve": time.perf_counter() - started}, http_detail())
     except Exception as e:
         fail_playback(f"Cannot load episode {url}: {e}")
         return
@@ -177,32 +256,54 @@ def search(args):
     safe_build_lists(data, new_args, new_args["url"][0])
 
 def get_and_build_lists(args, url_args="?"):
-
-    cache = load_cache()
-
     xbmc.log(f"Get and build: {args} (url args: {url_args})", xbmc.LOGINFO)
     url = args.get("url", [RADIOFRANCE_PAGE])[0]
+    key = url + url_args
+    timings = {"startup": STARTUP}
+    notes = ""
 
-    now = datetime.datetime.now()
-    if url + url_args in cache and now - datetime.datetime.fromisoformat(cache[url + url_args]['datetime']) < CACHE_TIMEOUT:
-        xbmc.log(f"Using cached data for url: {url + url_args}", xbmc.LOGINFO)
-        data = cache[url + url_args]['data']
-    else:
+    started = time.perf_counter()
+    data = CACHE.get(key)
+    timings["cache read"] = time.perf_counter() - started
+
+    if data is None:
         try:
-            response = requests.get(f"{url}/__data.json{url_args}", timeout=HTTP_TIMEOUT)
-            response.raise_for_status()
-            data = expand_json(response.text)
+            started = time.perf_counter()
+            text = fetch_text(f"{url}/__data.json{url_args}")
+            timings["fetch"] = time.perf_counter() - started
+            notes = http_detail()
+            started = time.perf_counter()
+            data = expand_json(text)
+            timings["decode"] = time.perf_counter() - started
         except Exception as e:
             xbmc.log(f"Cannot load {url}: {e}", xbmc.LOGERROR)
             xbmcgui.Dialog().notification("RadioFrance", localize(30106), xbmcgui.NOTIFICATION_ERROR)
             xbmcplugin.endOfDirectory(addon_handle, succeeded=False)
             return
-        cache[url + url_args] = {'datetime': datetime.datetime.now().isoformat(), 'data': data}
-        save_cache(cache)
+        started = time.perf_counter()
+        CACHE.put(key, data)
+        timings["cache write"] = time.perf_counter() - started
+    else:
+        xbmc.log(f"Using cached data for url: {key}", xbmc.LOGINFO)
 
+    started = time.perf_counter()
     safe_build_lists(data, args, url)
+    timings["build"] = time.perf_counter() - started
+    log_timings(key, timings, notes)
+
+def http_detail():
+    """' (http: headers 430, body 24)': where the time of the last request went (see utils.last_http)."""
+    if not utils.last_http:
+        return ""
+    return " (http: " + ", ".join(f"{name} {seconds * 1000:.0f}" for name, seconds in utils.last_http.items()) + ")"
+
+def log_timings(what, timings, notes=""):
+    """One line per page with where the time went (in ms), to find out what is slow on a given device."""
+    details = " | ".join(f"{name} {seconds * 1000:.0f}" for name, seconds in timings.items())
+    xbmc.log(f"[timing] {what}: {details} | total {sum(timings.values()) * 1000:.0f} ms{notes}", xbmc.LOGINFO)
 
 def main():
+    utils.store = PageCache(LIVE_STORE_DIR, 1800)  # global state is set up by the entry point, not at import
     args = parse_qs(sys.argv[2][1:])
     mode = args.get("mode", [None])[0]
 
@@ -222,6 +323,10 @@ def main():
         brand(args)
     elif mode == "episode":
         episode(args)
+    elif mode == "timeshift":
+        timeshift(args)
+    elif mode == "skip":
+        skip(args)
     else:
         if mode == "podcasts":
             args["url"][0] += "/podcasts"

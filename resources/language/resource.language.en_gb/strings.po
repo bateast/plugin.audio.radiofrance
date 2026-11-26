@@ -42,3 +42,19 @@ msgstr "Unable to find the audio stream"
 msgctxt "#30106"
 msgid "page error"
 msgstr "Unable to load the RadioFrance page"
+
+msgctxt "#30107"
+msgid "rewind 5 min"
+msgstr "Rewind 5 minutes"
+
+msgctxt "#30108"
+msgid "rewind 15 min"
+msgstr "Rewind 15 minutes"
+
+msgctxt "#30109"
+msgid "rewind 1 h"
+msgstr "Rewind 1 hour"
+
+msgctxt "#30110"
+msgid "already live"
+msgstr "Already live"
