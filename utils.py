@@ -32,6 +32,7 @@ TIMESHIFT_PARAM = "timeshift"
 STREAM_HOST = "stream.radiofrance.fr"
 REWIND_CHOICES = ((30107, 300), (30108, 900), (30109, 3600))  # (label string id, seconds back)
 SKIP_BACK, SKIP_FORWARD = -15, 30  # the web player's buttons
+TIMESHIFT_LOOKBACK = 55 * 60  # how far back the stream's timeshift is trusted to reach (59 minutes were retrieved)
 STARTUP_ALLOWANCE = 5  # seconds of buffering at (re)start that do not count as time spent paused
 USER_AGENT = "Mozilla/5.0 (compatible; Kodi plugin.audio.radiofrance)"
 LIVEMETA_TIMEOUT = 3  # "now playing" only decorates a station: never let it hold up a listing

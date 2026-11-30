@@ -152,7 +152,10 @@ def brand(args):
 def timeshift(args):
     """A live radio played `offset` seconds behind live (from the "Rewind" entries of a station's context menu)."""
     url = args.get("url", [""])[0]
-    offset = -abs(int(args.get("offset", ["0"])[0]))
+    if "start" in args:  # "from the start of this programme"
+        offset = -max(0, int(time.time()) - int(args["start"][0]))
+    else:
+        offset = -abs(int(args.get("offset", ["0"])[0]))
     xbmc.log(f"[Rewind]: {url} by {-offset} s", xbmc.LOGINFO)
     try:
         stream = resolve_stream(url)
@@ -198,6 +201,77 @@ def skip(args):
     item.setPath(url)
     remember_live(state["stream"], new_offset)
     player.play(url, item)
+
+def timeshift_lookback():
+    """Seconds of live-stream history a programme can be replayed from when its audio is not published
+    (setting "Replay depth", in minutes; 55 minutes were verified, tools/probe_timeshift.py measures more)."""
+    import xbmcaddon
+    try:
+        minutes = xbmcaddon.Addon().getSettingInt("iptv_timeshift_minutes")
+    except (RuntimeError, KeyError, ValueError):
+        minutes = 0
+    return minutes * 60 if minutes > 0 else TIMESHIFT_LOOKBACK
+
+def replay(args):
+    """A programme of the guide (IPTV Simple's catchup-id): its published audio when there is one, else, if it
+    is recent, the live stream replayed from the programme's start."""
+    player, url = args.get("player", [""])[0], args.get("url", [""])[0]
+    start = int(args.get("start", ["0"])[0])
+    xbmc.log(f"[Replay]: player id {player}, start {start}", xbmc.LOGINFO)
+    if player:
+        try:
+            audio = aod_stream_url(fetch_data(aod_url(player), SITE_HEADERS))
+            play(podcast_url(audio))
+            return
+        except Exception as e:
+            xbmc.log(f"[Replay] no published audio for {player}: {e}", xbmc.LOGINFO)
+    age = int(time.time()) - start
+    if start and 0 <= age <= timeshift_lookback():
+        try:
+            stream = resolve_stream(url)
+        except Exception as e:
+            fail_playback(f"Cannot resolve live stream: {e}")
+            return
+        play_live(stream, -age)
+        return
+    fail_playback(f"Programme {player} is no longer available")
+
+PVR_DIR = os.path.join(xbmcvfs.translatePath('special://profile/addon_data/plugin.audio.radiofrance/'), 'iptv')
+
+def update_pvr_files(notify=False):
+    """Write the M3U and XMLTV files that IPTV Simple reads (see iptv.py); used by the service and the settings button."""
+    import xbmcaddon
+    import iptv  # only the PVR update needs it
+    addon = xbmcaddon.Addon()
+    temp = xbmcvfs.translatePath('special://temp/')
+    past = PageCache(os.path.join(temp, 'radiofrance_grid_past_v1'), 12 * 3600)  # a past day does not change
+    current = PageCache(os.path.join(temp, 'radiofrance_grid_v1'), 1800)
+    today = iptv.paris_date(time.time())
+
+    def fetch_page(url, day):
+        cache = past if day is not None and day < today else current
+        page = cache.get(url)
+        if page is None:
+            page = expand_json(fetch_text(url))
+            cache.put(url, page)
+        return page
+
+    started = time.perf_counter()
+    try:
+        report = iptv.update(PVR_DIR, fetch_page, time.time(), addon.getSettingInt("iptv_days_back"), addon.getSettingInt("iptv_days_forward"),
+                             lookback=timeshift_lookback())
+    except Exception as e:
+        xbmc.log(f"[iptv] update failed: {type(e).__name__}: {e}", xbmc.LOGERROR)
+        if notify:
+            xbmcgui.Dialog().notification("RadioFrance", localize(30207), xbmcgui.NOTIFICATION_ERROR)
+        return None
+    xbmc.log(f"[iptv] {report['channels']} channels, {report['programmes']} programmes in {(time.perf_counter() - started) * 1000:.0f} ms"
+             f"{' (kept the previous guide)' if report['kept_previous_guide'] else ''} -> {report['xmltv']}", xbmc.LOGINFO)
+    for error in report["errors"]:
+        xbmc.log(f"[iptv] {error}", xbmc.LOGINFO)
+    if notify:
+        xbmcgui.Dialog().notification("RadioFrance", localize(30206).format(report["channels"], report["programmes"]), xbmcgui.NOTIFICATION_INFO)
+    return report
 
 def episode(args):
     """Resolve an episode (player endpoint, or episode page) to its audio file and play it."""
@@ -327,6 +401,10 @@ def main():
         timeshift(args)
     elif mode == "skip":
         skip(args)
+    elif mode == "replay":
+        replay(args)
+    elif mode == "iptv_update":
+        update_pvr_files(notify=True)
     else:
         if mode == "podcasts":
             args["url"][0] += "/podcasts"

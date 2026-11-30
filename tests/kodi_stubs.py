@@ -3,6 +3,8 @@ import sys
 import types
 
 LOGDEBUG, LOGINFO, LOGERROR = 0, 1, 4
+# values of the add-on's settings, as getSettingBool / getSettingInt return them
+settings = {"iptv_enabled": False, "iptv_days_back": 3, "iptv_days_forward": 2, "iptv_interval_hours": 6, "iptv_timeshift_minutes": 55}
 state = types.SimpleNamespace(logs=[], listing=[], notifications=[], ended=[], resolved=[], builtins=[], played=[],
                               properties={}, player={"file": "", "time": 0.0}, installed=False)
 
@@ -69,7 +71,8 @@ def install(temp_dir="/tmp/"):
                                           log=lambda message, level=LOGINFO: state.logs.append((level, message)),
                                           executebuiltin=lambda command: state.builtins.append(command), Player=FakePlayer),
             "xbmcvfs": types.SimpleNamespace(translatePath=lambda path: temp_dir),
-            "xbmcaddon": types.SimpleNamespace(Addon=lambda: types.SimpleNamespace(getLocalizedString=lambda i: f"<str {i}>")),
+            "xbmcaddon": types.SimpleNamespace(Addon=lambda: types.SimpleNamespace(
+                getLocalizedString=lambda i: f"<str {i}>", getSettingBool=lambda key: bool(settings[key]), getSettingInt=lambda key: int(settings[key]))),
             "xbmcgui": types.SimpleNamespace(ListItem=FakeListItem, Dialog=FakeDialog, Window=FakeWindow,
                                              NOTIFICATION_ERROR="error", NOTIFICATION_INFO="info"),
             "xbmcplugin": types.SimpleNamespace(

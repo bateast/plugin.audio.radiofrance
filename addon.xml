@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.audio.radiofrance" name="RadioFrance — Lives and Podcasts" version="1.2.1" provider-name="bateast">
+<addon id="plugin.audio.radiofrance" name="RadioFrance — Lives and Podcasts" version="1.3.0" provider-name="bateast">
     <requires>
         <import addon="script.module.requests" version="2.25.1" />
         <import addon="xbmc.python" version="3.0.0" />
@@ -7,6 +7,7 @@
     <extension point="xbmc.python.pluginsource" library="default.py">
         <provides>audio</provides>
     </extension>
+    <extension point="xbmc.service" library="service.py"/>
     <extension point="xbmc.addon.metadata">
         <summary lang="en">https://www.radiofrance.fr</summary>
         <license>GPL-3.0-or-later</license>
@@ -15,6 +16,8 @@
         <source>https://github.com/bateast/plugin.audio.radiofrance</source>
         <platform>all</platform>
         <news>
+            v1.3.0 (2026-12)
+            - Kodi PVR: M3U + XMLTV programme guide for IPTV Simple (live radios, past and current programmes playable from their start from the guide)
             v1.2.1 (2026-11)
             - faster lists: sized artwork, one small cache file per page, offscreen list items
             - faster start-up: the standard library does the http requests (requests is only a fallback)
