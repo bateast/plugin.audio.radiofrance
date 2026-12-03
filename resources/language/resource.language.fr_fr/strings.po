@@ -106,3 +106,7 @@ msgstr "Profondeur de réécoute des émissions pas encore publiées (minutes)"
 msgctxt "#30211"
 msgid "pvr replay depth help"
 msgstr "Jusqu'où le direct peut être réécouté depuis le début d'une émission dont l'audio n'est pas (encore) publié. 55 est sûr ; tools/probe_timeshift.py mesure la profondeur réelle."
+
+msgctxt "#30212"
+msgid "pvr replay clamped"
+msgstr "Le début de cette émission n'est plus disponible : lecture à partir de {} minutes"

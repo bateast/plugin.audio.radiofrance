@@ -47,8 +47,13 @@ Every programme that can be played has a `catchup-id` (a plugin URL of this add-
   **Play programmes from here** goes on with the programmes that follow it.
 
 What plays: a programme whose audio is published is played from the site's podcast file (up to *days back*). One
-that is not published (yet, or ever: music programming) is played from the live stream's timeshift if it started less
-than the *Replay depth* ago (55 minutes by default, which is what was verified); older ones are not playable.
+that is not published (yet, or ever: music programming) is played from the live stream's timeshift for as long as any
+part of it is still within the *Replay depth* (55 minutes by default, which is what was verified): from its beginning
+when that is within the depth, otherwise from the earliest point the stream allows, and a notice says how many minutes
+are missing. Once all of it is older than the depth it is not playable.
+
+Verify that **Enable catchup** is on in the IPTV Simple instance (it is off by default: nothing is
+playable without it).
 
 # Copyrights & Licence
 

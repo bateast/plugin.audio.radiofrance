@@ -18,6 +18,7 @@
         <news>
             v1.3.0 (2026-12)
             - Kodi PVR: M3U + XMLTV programme guide for IPTV Simple (live radios, past and current programmes playable from their start from the guide)
+            - PVR: a programme stays playable while any part of it is in the stream's history (played from the earliest point, with a notice)
             v1.2.1 (2026-11)
             - faster lists: sized artwork, one small cache file per page, offscreen list items
             - faster start-up: the standard library does the http requests (requests is only a fallback)

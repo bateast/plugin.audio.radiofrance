@@ -106,3 +106,7 @@ msgstr "Replay depth for programmes not published yet (minutes)"
 msgctxt "#30211"
 msgid "pvr replay depth help"
 msgstr "How far back the live stream may be replayed from the start of a programme whose audio is not published (yet). 55 is safe; tools/probe_timeshift.py measures the real depth."
+
+msgctxt "#30212"
+msgid "pvr replay clamped"
+msgstr "The start of this programme is no longer available: playing from {} minutes in"

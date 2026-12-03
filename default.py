@@ -213,11 +213,12 @@ def timeshift_lookback():
     return minutes * 60 if minutes > 0 else TIMESHIFT_LOOKBACK
 
 def replay(args):
-    """A programme of the guide (IPTV Simple's catchup-id): its published audio when there is one, else, if it
-    is recent, the live stream replayed from the programme's start."""
+    """A programme of the guide (IPTV Simple's catchup-id): its published audio when there is one, else the live
+    stream replayed from the programme's start; if that start is already beyond the stream's history but part of
+    the programme is not, from the earliest point the stream allows (and the user is told how much is missing)."""
     player, url = args.get("player", [""])[0], args.get("url", [""])[0]
-    start = int(args.get("start", ["0"])[0])
-    xbmc.log(f"[Replay]: player id {player}, start {start}", xbmc.LOGINFO)
+    start, stop = int(args.get("start", ["0"])[0]), int(args.get("stop", ["0"])[0])
+    xbmc.log(f"[Replay]: player id {player}, start {start}, stop {stop}", xbmc.LOGINFO)
     if player:
         try:
             audio = aod_stream_url(fetch_data(aod_url(player), SITE_HEADERS))
@@ -225,14 +226,19 @@ def replay(args):
             return
         except Exception as e:
             xbmc.log(f"[Replay] no published audio for {player}: {e}", xbmc.LOGINFO)
-    age = int(time.time()) - start
-    if start and 0 <= age <= timeshift_lookback():
+    now, limit = int(time.time()), timeshift_lookback()
+    age = now - start
+    if start and age >= 0 and (age <= limit or (stop and now - stop <= limit)):
         try:
             stream = resolve_stream(url)
         except Exception as e:
             fail_playback(f"Cannot resolve live stream: {e}")
             return
-        play_live(stream, -age)
+        offset = min(age, limit)
+        if age - offset >= 60:
+            xbmcgui.Dialog().notification("RadioFrance", localize(30212).format((age - offset) // 60), xbmcgui.NOTIFICATION_INFO)
+        xbmc.log(f"[Replay] from the stream, {offset} s back (the programme started {age} s ago, depth {limit} s)", xbmc.LOGINFO)
+        play_live(stream, -offset)
         return
     fail_playback(f"Programme {player} is no longer available")
 
@@ -266,7 +272,8 @@ def update_pvr_files(notify=False):
             xbmcgui.Dialog().notification("RadioFrance", localize(30207), xbmcgui.NOTIFICATION_ERROR)
         return None
     xbmc.log(f"[iptv] {report['channels']} channels, {report['programmes']} programmes in {(time.perf_counter() - started) * 1000:.0f} ms"
-             f"{' (kept the previous guide)' if report['kept_previous_guide'] else ''} -> {report['xmltv']}", xbmc.LOGINFO)
+             f"{' (kept the previous guide)' if report['kept_previous_guide'] else ''} -> {report['xmltv']}; replay: "
+             f"{report['replayable']['published']} published, {report['replayable']['stream']} from the stream", xbmc.LOGINFO)
     for error in report["errors"]:
         xbmc.log(f"[iptv] {error}", xbmc.LOGINFO)
     if notify:
