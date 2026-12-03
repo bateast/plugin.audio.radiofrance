@@ -137,14 +137,19 @@ def timeline(days):
 
 def catchup_id(channel, programme, now, lookback=TIMESHIFT_LOOKBACK):
     """Plugin URL that plays a programme (IPTV Simple `catchup="vod"`), or None when it cannot be played yet
-    or any more: it must have started, and either its audio be published, or it be recent enough (`lookback`
-    seconds) for the stream's timeshift (see replay() in default.py, which tries the published audio first)."""
+    or any more: it must have started, and either its audio be published, or part of it still be within the
+    stream's history (it ended less than `lookback` seconds ago). replay() in default.py tries the published
+    audio first, then the stream from the programme's start, or from the earliest point the stream allows."""
     if programme["start"] > now or not programme["player"]:
         return None
-    if not programme["audio"] and now - programme["start"] > lookback:
+    end = programme.get("stop") or programme["start"]
+    if not programme["audio"] and now - end > lookback:
         return None
-    return PLUGIN_URL + "?" + urlencode({"mode": "replay", "player": programme["player"],
-                                         "start": programme["start"], "url": channel["lookup"]})
+    query = {"mode": "replay", "player": programme["player"], "start": programme["start"]}
+    if programme.get("stop"):
+        query["stop"] = programme["stop"]
+    query["url"] = channel["lookup"]
+    return PLUGIN_URL + "?" + urlencode(query)
 
 
 # ------------------------------------------------------------------------------------------------ files
@@ -225,6 +230,11 @@ def update(directory, fetch_page, now, days_back=3, days_forward=2, workers=4, l
                 errors.append(error)
     timelines = {channel_id: timeline(day_lists) for channel_id, day_lists in collected.items()}
     total = sum(len(items) for items in timelines.values())
+    replayable = {"published": 0, "stream": 0}  # what the guide lets Kodi play, and from where
+    for channel in channels:
+        for programme in timelines[channel["id"]]:
+            if catchup_id(channel, programme, now, lookback):
+                replayable["published" if programme["audio"] else "stream"] += 1
 
     m3u_path, xmltv_path = os.path.join(directory, M3U_NAME), os.path.join(directory, XMLTV_NAME)
     kept_previous_guide = not total and os.path.exists(xmltv_path)
@@ -232,4 +242,4 @@ def update(directory, fetch_page, now, days_back=3, days_forward=2, workers=4, l
     if not kept_previous_guide:
         write_atomic(xmltv_path, xmltv(channels, timelines, now, lookback))
     return {"channels": len(channels), "programmes": total, "errors": errors,
-            "kept_previous_guide": kept_previous_guide, "m3u": m3u_path, "xmltv": xmltv_path}
+            "kept_previous_guide": kept_previous_guide, "replayable": replayable, "m3u": m3u_path, "xmltv": xmltv_path}

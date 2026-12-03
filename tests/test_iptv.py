@@ -212,6 +212,8 @@ class Update(unittest.TestCase):
         report = iptv.update(self.dir, self.fetch(), NOW, days_back=2, days_forward=1)
         self.assertEqual((report["channels"], report["errors"]), (2, []))
         self.assertTrue(os.path.exists(report["m3u"]) and os.path.exists(report["xmltv"]))
+        self.assertEqual(set(report["replayable"]), {"published", "stream"})
+        self.assertGreater(report["replayable"]["published"], 0)
         grids = [u for u, _ in self.requested if "grille" in u]
         self.assertTrue(all("/franceinter/" in u for u in grids))                    # not for /podcasts/enfants
         self.assertEqual(len(grids), 4 + 1)                                          # 2 back + today + 1 ahead, + the site's "today"
@@ -364,7 +366,7 @@ class ReplayDepth(unittest.TestCase):
         items = iptv.timeline([iptv.programmes_from_grid(grid(entry(NOW - 2 * 3600, "Old", audio=False), entry(NOW - 3600, "Newer", audio=False)))])
         short = ET.fromstring(iptv.xmltv([CHANNEL], {CHANNEL["id"]: items}, NOW).encode()).findall("programme")
         deep = ET.fromstring(iptv.xmltv([CHANNEL], {CHANNEL["id"]: items}, NOW, lookback=3 * 3600).encode()).findall("programme")
-        self.assertEqual([p.get("catchup-id") is not None for p in short], [False, False])
+        self.assertEqual([p.get("catchup-id") is not None for p in short], [False, True])   # "Old" ended an hour ago, "Newer" just now
         self.assertEqual([p.get("catchup-id") is not None for p in deep], [True, True])
 
     def test_the_setting_is_read_in_minutes(self):
@@ -382,6 +384,61 @@ class ReplayDepth(unittest.TestCase):
         with mock.patch.object(default, "fetch_data", side_effect=OSError("404")), mock.patch.object(default, "fetch_live", return_value={"sources": [{"url": stream}]}):
             default.replay(args)
         self.assertAlmostEqual(utils.stream_offset(self.state.resolved[0][1]), -7200, delta=3)   # 2 h: refused at the default 55 minutes
+
+    def test_catchup_id_carries_the_end_of_the_programme(self):
+        p = iptv.timeline([iptv.programmes_from_grid(grid(entry(NOW - 3000, "p", audio=False), entry(NOW - 1200, "q", audio=False)))])[0]
+        query = parse_qs(urlparse(iptv.catchup_id(CHANNEL, p, NOW)).query)
+        self.assertEqual((query["start"], query["stop"]), ([str(NOW - 3000)], [str(NOW - 1200)]))
+
+    def test_unpublished_programme_is_playable_while_any_of_it_is_in_the_history(self):
+        make = lambda start, stop: dict(iptv.programmes_from_grid(grid(entry(start, "p", audio=False)))[0], stop=stop)
+        self.assertIsNotNone(iptv.catchup_id(CHANNEL, make(NOW - 67 * 60, NOW - 10 * 60), NOW))     # the screenshot's case
+        self.assertIsNone(iptv.catchup_id(CHANNEL, make(NOW - 3 * 3600, NOW - 2 * 3600), NOW))       # all of it is gone
+        self.assertIsNotNone(iptv.catchup_id(CHANNEL, make(NOW - 3 * 3600, NOW - 2 * 3600), NOW, lookback=3 * 3600))
+
+    def replay_args(self, started_ago, ended_ago=None):
+        now = int(default.time.time())
+        args = {"mode": ["replay"], "player": ["pid"], "start": [str(now - started_ago)], "url": ["https://www.radiofrance.fr/transistor/live/1"]}
+        if ended_ago is not None:
+            args["stop"] = [str(now - ended_ago)]
+        return args
+
+    def replay_from_the_stream(self, args):
+        stream = "https://stream.radiofrance.fr/franceinter/franceinter.m3u8?id=radiofrance"
+        with mock.patch.object(default, "fetch_data", side_effect=OSError("404")), mock.patch.object(default, "fetch_live", return_value={"sources": [{"url": stream}]}):
+            default.replay(args)
+
+    def test_a_programme_whose_start_is_gone_is_played_from_the_earliest_point_and_the_user_is_told(self):
+        self.replay_from_the_stream(self.replay_args(67 * 60, ended_ago=10 * 60))
+        (ok, url), = self.state.resolved
+        self.assertTrue(ok)
+        self.assertAlmostEqual(utils.stream_offset(url), -55 * 60, delta=3)                          # the depth, not the 67 minutes
+        self.assertEqual(self.state.notifications[-1][1], "<str 30212>")
+
+    def test_the_notice_says_how_many_minutes_are_missing(self):
+        with mock.patch.object(default, "localize", side_effect=lambda i: "missing {} min"):
+            self.replay_from_the_stream(self.replay_args(67 * 60, ended_ago=10 * 60))
+        self.assertEqual(self.state.notifications[-1][1], "missing 12 min")
+
+    def test_nothing_is_said_when_the_start_is_available(self):
+        self.replay_from_the_stream(self.replay_args(20 * 60, ended_ago=0))
+        self.assertTrue(self.state.resolved[0][0])
+        self.assertEqual(self.state.notifications, [])
+
+    def test_a_programme_entirely_beyond_the_history_is_refused(self):
+        self.replay_from_the_stream(self.replay_args(3 * 3600, ended_ago=2 * 3600))
+        self.assertEqual(self.state.resolved, [(False, None)])
+
+    def test_a_guide_written_before_the_end_was_in_the_url_keeps_the_old_rule(self):
+        self.replay_from_the_stream(self.replay_args(67 * 60))                                       # no stop parameter
+        self.assertEqual(self.state.resolved, [(False, None)])
+
+    def test_a_published_programme_is_never_clamped(self):
+        answer = {"sources": [{"url": "https://m/x.m4a", "preset": {"bitrate": 192}}]}
+        with mock.patch.object(default, "fetch_data", return_value=answer):
+            default.replay(self.replay_args(5 * 86400, ended_ago=5 * 86400 - 3000))
+        self.assertEqual(self.state.resolved, [(True, "https://m/x.m4a")])
+        self.assertEqual(self.state.notifications, [])
 
     def test_replay_refuses_what_is_deeper_than_the_setting(self):
         args = {"mode": ["replay"], "player": ["pid"], "start": [str(int(default.time.time()) - 2 * 3600)], "url": ["x"]}
@@ -409,6 +466,8 @@ class WhatKodiDoesInTheGuide(unittest.TestCase):
         items = iptv.timeline([iptv.programmes_from_grid(grid(
             entry(NOW - 86400, "Yesterday, published", audio=True, duration=3000),
             entry(NOW - 3 * 3600, "Three hours ago, music (not published)", audio=False),
+            entry(NOW - 2 * 3600, "Two hours ago, published", audio=True, duration=1800),
+            entry(NOW - 67 * 60, "Just ended, not yet published", audio=False),      # started 67 min ago, ended 40 min ago
             entry(NOW - 2400, "Forty minutes ago, not yet published", audio=False),
             entry(NOW - 600, "On air", audio=False),
             entry(NOW + 3000, "Later", audio=False)))])
@@ -423,6 +482,10 @@ class WhatKodiDoesInTheGuide(unittest.TestCase):
 
     def test_old_unpublished_programmes_only_show_their_information(self):
         self.assertEqual(self.outcomes()["Three hours ago"], "information")
+
+    def test_a_programme_that_just_ended_is_playable_even_if_its_start_is_gone(self):
+        # started 67 minutes ago (past the 55-minute depth), ended 40 minutes ago: most of it is still in the stream
+        self.assertEqual(self.outcomes()["Just ended"], "play from the start")
 
     def test_a_deeper_replay_depth_turns_them_into_playable_ones(self):
         self.assertEqual(self.outcomes(lookback=4 * 3600)["Three hours ago"], "play from the start")

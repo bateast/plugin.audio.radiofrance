@@ -19,43 +19,11 @@
             v1.3.0 (2026-12)
             - Kodi PVR: M3U + XMLTV programme guide for IPTV Simple (live radios, past and current programmes playable from their start from the guide)
             v1.2.1 (2026-11)
-            - faster lists: sized artwork, one small cache file per page, offscreen list items
-            - faster start-up: the standard library does the http requests (requests is only a fallback)
-            - live radio rewind like the web player (station context menu; optional keymap for back 15 s / forward 30 s)
-            - menus built without importing the thread pool (it was ~100 ms per menu on a small device)
-            - stream lookup of a radio kept 30 minutes (only "now playing" is requested each time)
-            - lazy imports: runs served from the cache or only playing start about 3 times faster
-            - [timing] lines in the log: start-up, cache read, fetch (http headers/body), decode, build
+            - faster lists and start-up
+            - live radio rewind like the player
             v1.2.0 (2026-11)
-            - adapt to the new RadioFrance data model (__typename, Highlight_* blocks, image ids, episode pages)
-            - episode audio is resolved when played through the site's player endpoint (listings no longer carry it)
-            - live radios use the new transistor/livemeta endpoints (HLS stream, current show)
-            - fix: json decoding of pages with null nodes, sliders, single-episode blocks, paging, release dates
-            - search uses the site's new search function (results: shows, people, episodes; first page)
-            - create_item raises ItemCreationError; a broken item is skipped instead of aborting the listing
+            - adapt to the new RadioFrance data model
             - video reports (franceinfo) are listed
-            v1.1.4 (2024-11)
-            - minor fix on slider element
-            v1.1.3 (2024-10)
-            - robustify against radiofrance pages
-            v1.1.2 (2024-10)
-            - refactor
-            - speed-up by caching http responses
-            v1.1.1 (2024-09)
-            - robustify against json parsing errors
-            v1.1.0 (2024-08)
-            - Speedup by using multithreading pool
-            - [backend] rework to move gui element creation to Class based structure
-            v1.0.0 (2024-08)
-            - Open to live station and RadioFrance landing page
-            - Add translation
-            - *Rename to RadioFrance*
-            - add formal icon and fanart
-            v0.1.0 (2024-04-23)
-            - First workable version
-            v0.2.0 (2024-04-24)
-            - Major cleanup for to handle more properly RadioFrance svelte logic
-            - Add Search function
         </news>
         <assets>
             <icon>resources/icon.png</icon>
